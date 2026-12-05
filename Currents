@@ -1,0 +1,222 @@
+"""
+ASCII 'Currents' - live pop-up window.   (needs: numpy, pillow  -  tkinter ships with Anaconda)
+
+  python currents.py            open the window
+  python currents.py 900        open it 900 px wide
+  python currents.py save a.mp4 render a 19 s mp4 instead (needs imageio-ffmpeg or ffmpeg)
+
+Window controls:  drag the edges to resize | mouse wheel or + / - = bigger / smaller
+                  F or F11 = fullscreen   | Esc = leave fullscreen / quit
+"""
+import os, sys, time, subprocess, numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+# ------------------------------------------------------------------ settings
+S = 840                  # internal render size in px (window just scales it)
+CW, CH = 4, 8            # character cell size in px
+C, R = S // CW, S // CH  # grid of characters
+FPS = 30
+LINES = 50               # stripe density
+RAMP = " .\\%#@"         # glyphs, empty -> dense
+BPM = 125
+
+# ------------------------------------------------------------------ glyph atlas
+FONT_PATHS = [
+    "C:/Windows/Fonts/consolab.ttf", "C:/Windows/Fonts/courbd.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+]
+font = ImageFont.truetype(next(p for p in FONT_PATHS if os.path.exists(p)), 9)
+atlas = np.zeros((len(RAMP), CH, CW), np.float32)
+for i, ch in enumerate(RAMP):
+    im = Image.new("L", (CW, CH), 0)
+    ImageDraw.Draw(im).text((0, -1), ch, 255, font=font)
+    atlas[i] = np.asarray(im) / 255
+
+# ------------------------------------------------------------------ geometry (all 0..1)
+X, Y = np.meshgrid((np.arange(C) + .5) / C, (np.arange(R) + .5) / R)
+rng = np.random.default_rng(3)
+GRAIN = rng.random((R, C)).astype(np.float32)
+
+def smooth(a, b, x):
+    k = np.clip((x - a) / (b - a), 0, 1)
+    return k * k * (3 - 2 * k)
+
+def mix(a, b, k):                       # k broadcast over the colour axis
+    return a + (b - a) * k[..., None]
+
+VP = (-0.36, -0.50)                     # vanishing point the stripes fan out from
+TH = np.arctan2(Y - VP[1], X - VP[0])
+TH0 = np.arctan2(1.0, 0.78)             # angle of the red line
+DIST = np.hypot(X - VP[0], Y - VP[1])
+
+BALL = (0.545, 0.648); RX, RY = 0.118, 0.105
+AX = np.array([0.64, 0.77])             # red line / trail direction
+
+TRAIL = np.array([[.60,.735],[.66,.76],[.72,.79],[.77,.83],[.80,.88],
+                  [.79,.92],[.74,.935],[.72,.955],[.77,.985],[.84,1.03]])
+TWID = np.array([.010,.011,.013,.019,.028,.034,.030,.024,.026,.030])
+SEG = np.hypot(*np.diff(TRAIL, axis=0).T)
+CUM = np.r_[0, np.cumsum(SEG)]
+
+# palette
+LAV, PUR, GAP = np.array([222,190,250.]), np.array([140,82,205.]), np.array([22,4,42.])
+PINK, RED = np.array([255,70,140.]), np.array([238,28,62.])
+ORANGE, YELLOW = np.array([255,135,20.]), np.array([255,214,50.])
+
+def trail_field(t):
+    xs = X + 0.004 * np.sin(Y * 38 - t * 3)
+    best = np.full(X.shape, 9.0); sb = np.zeros(X.shape)
+    for i in range(len(TRAIL) - 1):
+        a, ab = TRAIL[i], TRAIL[i + 1] - TRAIL[i]
+        k = np.clip(((xs - a[0]) * ab[0] + (Y - a[1]) * ab[1]) / (ab @ ab), 0, 1)
+        d = np.hypot(xs - (a[0] + k * ab[0]), Y - (a[1] + k * ab[1]))
+        m = d < best
+        best = np.where(m, d, best)
+        sb = np.where(m, (CUM[i] + k * SEG[i]) / CUM[-1], sb)
+    return best, sb, np.interp(sb, CUM / CUM[-1], TWID)
+
+def stripes(t, Xs, Ys):
+    """radial fan of lines with rippling 'currents' near the bottom and around the ball"""
+    th = np.arctan2(Ys - VP[1], Xs - VP[0])
+    rb = np.hypot((Xs - BALL[0]) / RX, (Ys - BALL[1]) / RY)
+    env = 1.25 * smooth(0.50, 0.97, Ys) * (1 - 0.35 * smooth(0.0, 0.3, Xs)) \
+        + 1.1 * np.exp(-(rb / 2.4) ** 2) \
+        + 1.0 * smooth(0.55, 0.95, Xs) * smooth(0.50, 0.85, Ys)
+    warp = env * (np.sin(11 * Xs + 7 * Ys - 1.1 * t) + 0.6 * np.sin(23 * Xs - 13 * Ys + 0.8 * t + 1.7)
+                  + 0.4 * np.sin(5 * Xs + 31 * Ys - 1.6 * t))
+    w = (th - TH0) * LINES + warp - 0.5 * t
+    return smooth(0.10, 0.50, np.cos(2 * np.pi * w))
+
+# ------------------------------------------------------------------ one frame
+def frame(t):
+    beat = (t * BPM / 60) % 1
+    pulse = 0.88 + 0.22 * np.exp(-beat * 5)
+
+    # ball-relative coordinates
+    nx, ny = (X - BALL[0]) / RX, (Y - BALL[1]) / RY
+    rb = np.hypot(nx, ny)
+
+    # --- stripes (2x2 supersampled so thin lines don't alias on the character grid)
+    lv = 0
+    for ox, oy in ((-.25, -.25), (.25, -.25), (-.25, .25), (.25, .25)):
+        lv = lv + stripes(t, X + ox / C, Y + oy / R)
+    lv = lv / 4
+
+    # --- haze: top-right falls into black
+    dark = smooth(0.55, 1.15, X - 1.6 * Y + 0.15) * 0.93
+    lv = np.clip(lv + (GRAIN - 0.5) * 0.6 * smooth(0.25, 0.9, dark), 0, 1)
+    up = 1 - smooth(0.05, 0.55, Y)
+    line_col = mix(LAV, PUR, up * 0.55) * (1 - dark[..., None] * 0.85)
+    gap_col = GAP * (1 - dark[..., None])
+
+    # --- red line from the top-left corner down to the ball
+    xr = 0.03 + 0.78 * Y
+    perp = np.abs(X - xr) * 0.79
+    rw = 0.010 + 0.024 * smooth(0.35, 0.55, Y)
+    red_a = (1 - smooth(rw * 0.6, rw * 1.25, perp)) * (Y < BALL[1] - 0.05)
+    lv *= 1 - 0.8 * np.exp(-(perp / (rw + 0.02)) ** 2) * (Y < BALL[1])
+
+    # --- ball halo: dark moat + pink glow along the red line / trail axis
+    cosang = (nx * AX[0] + ny * AX[1]) / np.maximum(rb, 1e-3)
+    moat = np.exp(-((rb - 1.08) / 0.2) ** 2)
+    lv *= 1 - 0.85 * moat
+    glow = np.exp(-(np.maximum(rb - 0.97, 0) / 0.16) ** 2) * cosang ** 2 * (rb > 0.9)
+
+    # --- trail: red -> orange -> yellow ribbon, black moat around it
+    d, s, wid = trail_field(t)
+    tr_a = 1 - smooth(wid * 0.6, wid * 1.05, d)
+    lv *= 1 - 0.92 * np.exp(-(np.maximum(d - wid, 0) / 0.028) ** 2)
+    tcol = mix(mix(mix(RED + 0 * X[..., None], ORANGE, smooth(.35, .55, s)),
+                   YELLOW, smooth(.55, .72, s)), ORANGE, smooth(.86, 1.0, s))
+
+    # --- compose line field, then paint overlays
+    fg = line_col.copy()
+    bg = mix(gap_col, line_col * 0.16, lv)
+    rc = mix(RED + 0 * X[..., None], PINK, smooth(0.38, 0.55, Y)) * pulse
+    for a, col in ((red_a, rc), (tr_a, tcol * pulse), (glow * 0.9, PINK + 0 * X[..., None])):
+        fg = mix(fg, col, a); bg = mix(bg, col * 0.55, a); lv = np.maximum(lv, a)
+
+    # --- chrome ball
+    ball = rb < 1
+    nz = np.sqrt(np.clip(1 - rb ** 2, 0, 1))
+    lam = np.clip(-0.55 * nx - 0.6 * ny + 0.6 * nz, 0, 1)
+    spec = np.exp(-(((nx + .35) / .28) ** 2 + ((ny + .35) / .22) ** 2)) \
+         + 0.7 * np.exp(-(((nx - .05) / .15) ** 2 + ((ny + .55) / .10) ** 2))
+    rim = 0.5 * np.exp(-(((nx + .7) / .25) ** 2 + ((ny - .55) / .25) ** 2))
+    shade = np.clip((0.30 + 0.30 * nz) * (0.45 + 0.9 * lam) * (1 - 0.5 * smooth(-.2, .8, ny))
+                    + 1.3 * spec + rim, 0, 1) * (0.7 + 0.3 * nz ** 0.5)
+    bcol = np.array([215., 215., 228.])[None, None] * (0.22 + 0.95 * shade[..., None])
+    fg = np.where(ball[..., None], bcol, fg)
+    bg = np.where(ball[..., None], bcol * 0.42, bg)
+    lv = np.where(ball, 0.35 + 0.65 * shade, lv)
+
+    # --- glyphs
+    idx = np.clip((lv * (len(RAMP) - 1) + 0.5).astype(int), 0, len(RAMP) - 1)
+    a = atlas[idx][..., None]
+    img = bg[:, :, None, None, :] + a * (fg - bg)[:, :, None, None, :]   # R,C,CH,CW,3
+    img = img.transpose(0, 2, 1, 3, 4).reshape(R * CH, C * CW, 3)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+# ------------------------------------------------------------------ pop-up window
+def run_window(size):
+    import tkinter as tk
+    from PIL import ImageTk
+    root = tk.Tk()
+    root.title("Currents  -  drag edges / mouse wheel / +- to resize, F = fullscreen, Esc = quit")
+    root.geometry(f"{size}x{size}"); root.minsize(200, 200); root.configure(bg="black")
+    canvas = tk.Canvas(root, bg="black", highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+    item = canvas.create_image(0, 0, anchor="center")
+    start = time.time()
+
+    def tick():
+        t0 = time.time()
+        w, h = max(canvas.winfo_width(), 2), max(canvas.winfo_height(), 2)
+        s = max(64, min(w, h))                               # keep it square
+        img = Image.fromarray(frame(t0 - start))
+        if s != S:
+            img = img.resize((s, s), Image.BILINEAR)
+        photo = ImageTk.PhotoImage(img)
+        canvas.itemconfig(item, image=photo); canvas.coords(item, w // 2, h // 2)
+        canvas.image = photo
+        root.after(max(1, int(1000 / FPS - (time.time() - t0) * 1000)), tick)
+
+    def scale(k):
+        if root.attributes("-fullscreen"): return
+        s = int(max(200, min(root.winfo_width(), root.winfo_height()) * k))
+        root.geometry(f"{s}x{s}")
+
+    def fullscreen(_=None):
+        root.attributes("-fullscreen", not root.attributes("-fullscreen"))
+
+    def esc(_=None):
+        if root.attributes("-fullscreen"): root.attributes("-fullscreen", False)
+        else: root.destroy()
+
+    root.bind("<Escape>", esc)
+    for k in ("f", "F", "<F11>"): root.bind(k if k.startswith("<") else f"<{k}>", fullscreen)
+    for k in ("plus", "equal", "KP_Add"): root.bind(f"<{k}>", lambda e: scale(1.1))
+    for k in ("minus", "KP_Subtract"): root.bind(f"<{k}>", lambda e: scale(1 / 1.1))
+    root.bind("<MouseWheel>", lambda e: scale(1.06 if e.delta > 0 else 1 / 1.06))
+    tick(); root.mainloop()
+
+
+def save_mp4(out, secs=19.2):
+    try:
+        import imageio_ffmpeg; exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        exe = "ffmpeg"
+    ff = subprocess.Popen([exe, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                           "-s", f"{S}x{S}", "-r", str(FPS), "-i", "-", "-c:v", "libx264",
+                           "-crf", "18", "-pix_fmt", "yuv420p", out], stdin=subprocess.PIPE)
+    for n in range(int(FPS * secs)):
+        ff.stdin.write(frame(n / FPS).tobytes())
+    ff.stdin.close(); ff.wait(); print("saved", out)
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a and a[0] == "save":
+        save_mp4(a[1] if len(a) > 1 else "currents.mp4")
+    else:
+        run_window(int(a[0]) if a else 800)
